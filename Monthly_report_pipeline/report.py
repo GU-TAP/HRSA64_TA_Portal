@@ -8,13 +8,28 @@ import os
 import re
 import sys
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
 import plotly.io as pio
+
+
+# The program runs on US Eastern Time, so "today" (report date, file-name suffix,
+# overdue flags, scheduled-vs-completed ITAs) follows New York time wherever the
+# script is run. America/New_York switches between EST and EDT automatically.
+try:
+    from zoneinfo import ZoneInfo
+    REPORT_TZ = ZoneInfo("America/New_York")
+except Exception:  # no tz database available: fall back to fixed EST (UTC-5)
+    REPORT_TZ = timezone(timedelta(hours=-5), "EST")
+
+
+def now_et() -> datetime:
+    """Current date and time in US Eastern Time."""
+    return datetime.now(REPORT_TZ)
 
 
 DATE_COLS = ["Submit Date", "Assigned Date", "Close Date", "Targeted Due Date", "Last Transfer Date"]
@@ -33,14 +48,14 @@ JURISDICTION_BLANKS = {"", "unknown", "n/a", "na", "none", "null", "tbd", "-", "
 CANONICAL_JURISDICTIONS = [
     "Maricopa Co. - Arizona", "Alameda Co. - California", "Los Angeles Co. - California",
     "Orange Co. - California", "Riverside Co. - California", "Sacramento Co. - California",
-    "San Bernadino Co. -California", "San Diego Co. - California", "San Francisco Co. - California",
+    "San Bernardino Co. - California", "San Diego Co. - California", "San Francisco Co. - California",
     "Broward Co. - Florida", "Duval Co. - Florida", "Hillsborough Co. - Florida",
     "Miami-Dade Co. - Florida", "Orange Co. - Florida", "Palm Beach Co. - Florida",
     "Pinellas Co. - Florida", "Cobb Co. - Georgia", "Dekalb Co. - Georgia",
     "Fulton Co. - Georgia", "Gwinnett Co. - Georgia", "Cook Co. - Illinois",
-    "Marion Co. - Indiana", "East Baton Rough Parish - Louisiana", "Orleans Parish - Louisiana",
+    "Marion Co. - Indiana", "East Baton Rouge Parish - Louisiana", "Orleans Parish - Louisiana",
     "Baltimore City - Maryland", "Montgomery Co. - Maryland", "Prince George's Co. - Maryland",
-    "Suffolk Co. - Massachusetts", "Wayne Co. - Michigan", "Clark Co. - Neveda",
+    "Suffolk Co. - Massachusetts", "Wayne Co. - Michigan", "Clark Co. - Nevada",
     "Essex Co. - New Jersey", "Hudson Co. - New Jersey", "Bronx Co. - New York",
     "Kings Co. - New York", "New York Co. - New York", "Queens Co. - New York",
     "Mecklenburg Co. - North Carolina", "Cuyahoga Co. - Ohio", "Franklin Co. - Ohio",
@@ -99,6 +114,11 @@ STATE_ABBR = {
 # Cities the sheets use in place of the county/parish that is the real jurisdiction.
 CITY_TO_PLACE = {
     "atlanta": ("fulton", "georgia"),            "austin": ("travis", "texas"),
+    "charlotte": ("mecklenburg", "north carolina"),
+    "cincinnati": ("hamilton", "ohio"),          "cleveland": ("cuyahoga", "ohio"),
+    "jersey city": ("hudson", "new jersey"),     "miami": ("miami dade", "florida"),
+    "oakland": ("alameda", "california"),        "orlando": ("orange", "florida"),
+    "san antonio": ("bexar", "texas"),
     "baton rouge": ("east baton rouge", "louisiana"),
     "boston": ("suffolk", "massachusetts"),      "chicago": ("cook", "illinois"),
     "columbus": ("franklin", "ohio"),            "dallas": ("dallas", "texas"),
@@ -700,6 +720,17 @@ def portal_group_sessions(df_inter: pd.DataFrame) -> list[dict[str, Any]]:
         day = date.strftime("%Y-%m-%d") if pd.notna(date) else ""
         key = (day, kind.casefold(), channel_lower, summary.casefold()) \
             if day and summary else ("other-unique", pos)
+        if kind == INTERACTION_CATEGORY_ITA and day:
+            # One ITA workshop = one event. Rows labelled "ITA#n - Place" group on the
+            # label; unlabelled rows (e.g. per-ticket notes written during an on-site
+            # workshop, each with its own summary) group on date + jurisdiction instead
+            # of becoming one "workshop" per summary.
+            label = _ITA_LABEL.match(summary.splitlines()[0] if summary else "")
+            if label:
+                key = (day, kind.casefold(), "label", int(label.group(1)))
+            else:
+                jur_key = clean_cell(row.get("Jurisdiction (Standardized)")).casefold()
+                key = (day, kind.casefold(), "jurisdiction", jur_key)
         if key not in groups:
             groups[key] = {
                 "id": None, "date": day, "month": day[:7], "category": kind,
@@ -708,6 +739,9 @@ def portal_group_sessions(df_inter: pd.DataFrame) -> list[dict[str, Any]]:
                 "complete": True, "ticket_ids": [], "_focuses": [],
             }
         event = groups[key]
+        # Keep every distinct summary of a merged workshop, not only the first.
+        if summary and summary not in event["notes"].split("\n\n"):
+            event["notes"] = (event["notes"] + "\n\n" + summary) if event["notes"] else summary
         jur = clean_cell(row.get("Jurisdiction (Standardized)"))
         if jur and jur.casefold() not in JURISDICTION_BLANKS and jur != "Unknown" and jur not in event["jurisdictions"]:
             event["jurisdictions"].append(jur)
@@ -764,8 +798,16 @@ _ITA_LABEL = re.compile(r"^\s*ITA\s*#?\s*(\d+)\s*(?:[-:–—]\s*(.*))?$", re.I)
 
 
 def portal_ita_sessions(group_sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """ITA workshops from the Interaction sheet, newest first, numbered by their ITA # label."""
-    today = datetime.now().strftime("%Y-%m-%d")
+    """ITA workshops from the Interaction sheet, newest first.
+
+    Numbering: the "ITA#n" label when the sheet has one; workshops logged without a
+    label continue the sequence in date order (after the highest labelled number), so
+    every row gets a real number instead of a placeholder.
+    Location: the host jurisdiction -- the place in the "ITA#n - Place" label,
+    standardized to its jurisdiction name; for unlabelled workshops, the attending
+    jurisdiction(s).
+    """
+    today = now_et().strftime("%Y-%m-%d")
     itas = []
     for s in group_sessions:
         if s.get("category") != INTERACTION_CATEGORY_ITA:
@@ -774,23 +816,32 @@ def portal_ita_sessions(group_sessions: list[dict[str, Any]]) -> list[dict[str, 
         label = clean_cell(rec.get("notes"))
         m = _ITA_LABEL.match(label.splitlines()[0] if label else "")
         rec["ita_number"] = int(m.group(1)) if m else None
-        # "ITA#3 - Washington, DC" -> where the workshop was held. Otherwise show the channel.
+        # "ITA#3 - Washington, DC" -> host jurisdiction "Washington, DC";
+        # "ITA#2 - Charlotte" -> "Mecklenburg Co. - North Carolina".
         held_at = clean_cell(m.group(2)) if m and m.group(2) else ""
         rec["channel"] = rec.get("location", "")
-        rec["location"] = held_at or rec.get("location", "")
+        if held_at:
+            rec["location"] = canonical_jurisdiction(held_at) or held_at
+        else:
+            jurs = [canonical_jurisdiction(j) or j for j in rec.get("jurisdictions", [])]
+            rec["location"] = "; ".join(dict.fromkeys(jurs)) or "Not recorded"
         # A workshop dated in the future is still scheduled; everything else has happened.
         rec["complete"] = not rec.get("date") or rec["date"] <= today
         rec["status"] = "Completed" if rec["complete"] else "Scheduled"
         itas.append(rec)
     itas.sort(key=lambda r: (r.get("date") or "", r.get("ita_number") or 0), reverse=True)
-    # Use the ITA # from the sheet as the row number; fall back to a running count.
-    unnumbered = len(itas)
+    # Use the ITA # from the sheet; number unlabelled workshops after the highest
+    # labelled one, oldest first, so they never collide with a labelled number.
+    next_no = max([r["ita_number"] for r in itas if r["ita_number"] is not None], default=0)
+    for rec in sorted((r for r in itas if r["ita_number"] is None),
+                      key=lambda r: (r.get("date") or "", r.get("location") or "")):
+        next_no += 1
+        rec["id"] = next_no
+        rec["numbered_by_script"] = True
     for rec in itas:
         if rec["ita_number"] is not None:
             rec["id"] = rec["ita_number"]
-        else:
-            rec["id"] = f"–{unnumbered}"
-        unnumbered -= 1
+    itas.sort(key=lambda r: (r.get("date") or "", r["id"]), reverse=True)
     return itas
 
 
@@ -1611,7 +1662,7 @@ HTML_TEMPLATE = r"""<!doctype html>
         </div>
         <div class="tableWrap short">
           <table>
-            <thead><tr><th>#</th><th>Date</th><th>Location</th><th class="num">Jurisdictions</th><th>Status</th></tr></thead>
+            <thead><tr><th>#</th><th>Date</th><th>Host jurisdiction</th><th class="num">Jurisdictions</th><th>Status</th></tr></thead>
             <tbody id="itaTbody"></tbody>
           </table>
         </div>
@@ -1668,7 +1719,7 @@ HTML_TEMPLATE = r"""<!doctype html>
 
     /* ===================== helpers ===================== */
     const MONTH_NAMES = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
-    const TODAY = new Date().toISOString().slice(0, 10);
+    const TODAY = "__TODAY_ET__";   /* report date in US Eastern Time, set in Python */
 
     function fmtNum(x){
       if (x === null || x === undefined || Number.isNaN(x)) return "—";
@@ -2507,7 +2558,8 @@ HTML_TEMPLATE = r"""<!doctype html>
         '<div style="display:flex; gap:10px; flex-wrap:wrap; margin-bottom:10px; align-items:center;">' +
           '<span class="pill accent" style="background:' + accent + ';"><b>' + esc(label) + ' #' + esc(a.id) + '</b></span>' +
           '<span class="pill"><b>Date:</b> ' + esc(a.date) + '</span>' +
-          (a.location ? '<span class="pill"><b>' + (kind === "PLN" ? "Interaction type" : "Location") + ':</b> ' + esc(a.location) + '</span>' : "") +
+          (a.location ? '<span class="pill"><b>' + (kind === "PLN" ? "Interaction type" : "Host jurisdiction") + ':</b> ' + esc(a.location) + '</span>' : "") +
+          (kind === "ITA" && a.numbered_by_script ? '<span class="pill" title="No ITA#n label in the sheet; numbered after the last labelled ITA">Number assigned by report</span>' : "") +
           (kind === "ITA" && a.channel ? '<span class="pill"><b>Interaction type:</b> ' + esc(a.channel) + '</span>' : "") +
           '<span class="badge ' + (a.complete ? "done" : "sched") + '">' + esc(a.complete ? "Complete" : (a.status || "Scheduled")) + '</span>' +
           '<span class="pill"><b>Jurisdictions:</b> ' + esc(a.jurisdiction_count) + '</span>' +
@@ -2930,7 +2982,7 @@ def _json_safe(value: Any) -> Any:
 
 def build_html(payload: dict, title: str, logo_path: str = "logo.png") -> str:
     data_json = json.dumps(_json_safe(payload), ensure_ascii=False, allow_nan=False).replace("</", "<\\/")
-    current_date = datetime.now().strftime("%b %d, %Y")
+    current_date = now_et().strftime("%b %d, %Y") + " (ET)"
 
     logo_block = ""
     if os.path.exists(logo_path):
@@ -2954,6 +3006,7 @@ def build_html(payload: dict, title: str, logo_path: str = "logo.png") -> str:
     html = HTML_TEMPLATE
     html = html.replace("__TITLE__", title)
     html = html.replace("__CURRENT_DATE__", current_date)
+    html = html.replace("__TODAY_ET__", now_et().strftime("%Y-%m-%d"))
     html = html.replace("__LOGO_BLOCK__", logo_block)
     html = html.replace("__PLOTLY_SNIPPET__", plotly_snippet)
     html = html.replace("__DATA_JSON__", data_json)
@@ -3036,7 +3089,7 @@ if __name__ == "__main__":
     out_html = args.out
     if "__" not in Path(out_html).stem:
         # Get current date in yyyymmdd format
-        date_suffix = datetime.now().strftime("__%Y%m%d")
+        date_suffix = now_et().strftime("__%Y%m%d")
         # Split filename into name and extension
         path = Path(out_html)
         out_html = str(path.parent / f"{path.stem}{date_suffix}{path.suffix}")
